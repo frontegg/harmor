@@ -7,7 +7,7 @@ export const isSensitiveName = (name: string): boolean =>
   !nonSensitiveNamePattern.test(name) && sensitiveNamePattern.test(name);
 
 export const secretValuePatterns: RegExp[] = [
-  /eyJ[\w-]+\.[\w-]+\.[\w-]*/g,
+  /eyJ[\w-]+(?:\.[\w-]*){2,4}/g,
   /(?<=\bBearer\s+)(?!_harmored_)[\w\-.~+/]{16,}=*/gi,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
   /\b(AKIA|ASIA)[0-9A-Z]{16}\b/g,

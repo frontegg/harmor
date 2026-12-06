@@ -9,6 +9,11 @@ type HarPostData = PostDataCommon & { params?: Param[]; text?: string };
 
 const urlHeaderNames = [ 'location', 'referer', 'content-location' ];
 
+const multipartBoundaryPattern = /;\s*boundary=(?:"([^"]+)"|([^\s;]+))/i;
+const multipartBodyStartPattern = /^--(\S+)\r?\ncontent-disposition:/i;
+const multipartHeadersEndPattern = /\r?\n\r?\n/;
+const multipartFieldNamePattern = /content-disposition:[^\r\n]*?;\s*name=(?:"([^"]*)"|([^\s;]+))/i;
+
 export const matchAll: NameMatcher = () => true;
 
 export const prefixMatcher = (prefixes: string[]): NameMatcher => {
@@ -112,6 +117,42 @@ const redactJson = (text: string, matcher: NameMatcher, redact: Redact): string 
   return hasRedactedValue ? redactedJson : text;
 };
 
+const findMultipartBoundary = (text: string, mimeType: string): string | undefined => {
+  const mimeTypeBoundary = multipartBoundaryPattern.exec(mimeType);
+  if (mimeTypeBoundary) {
+    return mimeTypeBoundary[1] ?? mimeTypeBoundary[2];
+  }
+  return multipartBodyStartPattern.exec(text)?.[1];
+};
+
+const redactMultipartPart = (part: string, matcher: NameMatcher, redact: Redact): string => {
+  const headersEnd = multipartHeadersEndPattern.exec(part);
+  if (!headersEnd) {
+    return part;
+  }
+  const nameMatch = multipartFieldNamePattern.exec(part.slice(0, headersEnd.index));
+  const fieldName = nameMatch?.[1] ?? nameMatch?.[2];
+  if (fieldName === undefined || !matcher(fieldName)) {
+    return part;
+  }
+  const valueStart = headersEnd.index + headersEnd[0].length;
+  const lineBreakAfterValue = /\r?\n$/.exec(part.slice(valueStart))?.[0] ?? '';
+  const value = part.slice(valueStart, part.length - lineBreakAfterValue.length);
+  if (!value) {
+    return part;
+  }
+  return `${part.slice(0, valueStart)}${redact(value)}${lineBreakAfterValue}`;
+};
+
+const redactMultipart = (text: string, mimeType: string, matcher: NameMatcher, redact: Redact): string => {
+  const boundary = findMultipartBoundary(text, mimeType);
+  const delimiter = `--${boundary}`;
+  if (!boundary || !text.includes(delimiter)) {
+    return redact(text);
+  }
+  return text.split(delimiter).map(part => redactMultipartPart(part, matcher, redact)).join(delimiter);
+};
+
 const redactBodyText = (text: string | undefined, mimeType: string | undefined, matcher: NameMatcher, redact: Redact): string | undefined => {
   if (!text) {
     return text;
@@ -121,6 +162,9 @@ const redactBodyText = (text: string | undefined, mimeType: string | undefined, 
   }
   if (/application\/x-www-form-urlencoded/i.test(mimeType ?? '')) {
     return redactPairs(text, '&', matcher, redact);
+  }
+  if (/^\s*multipart\//i.test(mimeType ?? '') || multipartBodyStartPattern.test(text)) {
+    return redactMultipart(text, mimeType ?? '', matcher, redact);
   }
   return text;
 };

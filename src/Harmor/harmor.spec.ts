@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Har } from 'har-format';
+import { Har, Param, PostDataCommon } from 'har-format';
 import Harmor from './index';
 import Crypto from '../crypto';
 import fronteggTemplate from '../templates/frontegg';
@@ -46,6 +46,27 @@ const harWithResponseText = (text: string): string => JSON.stringify({
     } ],
   },
 });
+
+type RecordedPostData = PostDataCommon & { params?: Param[]; text?: string };
+
+const harWithPostData = (postData: RecordedPostData): string => JSON.stringify({
+  log: {
+    version: '1.2',
+    creator: { name: 'harmor-test', version: '0.0.0' },
+    entries: [ {
+      request: { method: 'POST', url: 'https://app.example.test/login', headers: [], queryString: [], cookies: [], postData },
+      response: { status: 200, headers: [], cookies: [], content: { size: 0, mimeType: 'text/plain', text: '' } },
+    } ],
+  },
+});
+
+const sanitizeAndDecrypt = (template: HARmorTemplate, har: string): { output: string; decryptedValues: string } => {
+  const password = 'test-only-password-0000';
+  const encryptedOutput = JSON.parse(Harmor.Builder().fromTemplate({ ...template, encryption: { enabled: true, password } }).sanitize(har));
+  const decryptedValues = Crypto.decrypt(encryptedOutput.harmor, password);
+  delete encryptedOutput.harmor;
+  return { output: JSON.stringify(encryptedOutput), decryptedValues };
+};
 
 const templates: [ string, HARmorTemplate ][] = [
   [ 'harmor.template.json', { type: 'basic', ...repositoryTemplate } ],
@@ -140,7 +161,7 @@ describe('sanitize secret values by pattern', () => {
 
   const secretValues: [ string, string, string ][] = [
     [ 'JWT', `eyJhbGciOiJIUzI1NiJ9.${fakeJwtPayload}.fake-signature`, 'fake-signature' ],
-    [ 'JWE-style token', 'eyJhbGciOiJSU0EtT0FFUCJ9.fake-encrypted-key.fake-iv.fake-ciphertext.fake-tag', 'fake-encrypted-key' ],
+    [ 'JWE-style token', 'eyJhbGciOiJSU0EtT0FFUCJ9.fake-encrypted-key.fake-iv.fake-ciphertext.fake-tag', 'fake-ciphertext.fake-tag' ],
     [ 'Bearer token', 'Bearer fake-opaque-access-token-value', 'fake-opaque-access-token-value' ],
     [ 'private key', [ '-----BEGIN ' + 'PRIVATE KEY-----', 'fake-key-material', '-----END ' + 'PRIVATE KEY-----' ].join('\n'), 'fake-key-material' ],
     [ 'AWS access key id', fakeAwsKeyId, fakeAwsKeyId ],
@@ -157,5 +178,78 @@ describe('sanitize secret values by pattern', () => {
     expect(output).not.toContain(secretPart);
     expect(output).toContain('before ');
     expect(output).toContain(' after');
+  });
+});
+
+describe('sanitize a direct-encryption JWE', () => {
+  const directEncryptionHeader = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0';
+  const fakeJwe = `${directEncryptionHeader}..FAKE_JWE_IV_0020.FAKE_JWE_CIPHERTEXT_0021.FAKE_JWE_TAG_0022`;
+  const har = harWithResponseText(`before ${fakeJwe} after`);
+  const template: HARmorTemplate = { type: 'basic', ...repositoryTemplate };
+
+  it('redacts the whole token when it replaces values', () => {
+    const output = Harmor.Builder().fromTemplate(template).sanitize(har);
+
+    [ 'FAKE_JWE_IV_0020', 'FAKE_JWE_CIPHERTEXT_0021', 'FAKE_JWE_TAG_0022' ].forEach(segment => expect(output).not.toContain(segment));
+    expect(output).toContain('before _harmored_ after');
+  });
+
+  it('moves the whole token to the encrypted block when it encrypts values', () => {
+    const { output, decryptedValues } = sanitizeAndDecrypt(template, har);
+
+    [ 'FAKE_JWE_IV_0020', 'FAKE_JWE_CIPHERTEXT_0021', 'FAKE_JWE_TAG_0022' ].forEach(segment => expect(output).not.toContain(segment));
+    expect(decryptedValues).toContain(fakeJwe);
+  });
+});
+
+describe('sanitize a multipart body', () => {
+  const fakePassword = 'FAKE_MULTIPART_PASSWORD_0023';
+  const multipartText = [
+    '--review-boundary',
+    'Content-Disposition: form-data; name="username"',
+    '',
+    'test-user',
+    '--review-boundary',
+    'Content-Disposition: form-data; name="password"',
+    '',
+    fakePassword,
+    '--review-boundary--',
+    '',
+  ].join('\r\n');
+  const mimeType = 'multipart/form-data; boundary=review-boundary';
+  const template: HARmorTemplate = { type: 'basic', ...repositoryTemplate };
+
+  const postDataCases: [ string, RecordedPostData ][] = [
+    [ 'text only', { mimeType, text: multipartText } ],
+    [ 'params and text', { mimeType, text: multipartText, params: [ { name: 'username', value: 'test-user' }, { name: 'password', value: fakePassword } ] } ],
+  ];
+
+  describe.each(postDataCases)('with %s', (_caseName, postData) => {
+    const har = harWithPostData(postData);
+
+    it('redacts the sensitive field when it replaces values', () => {
+      const output = Harmor.Builder().fromTemplate(template).sanitize(har);
+
+      expect(output).not.toContain(fakePassword);
+      expect(output).toContain('test-user');
+      expect(output).toContain('name=\\"password\\"\\r\\n\\r\\n_harmored_\\r\\n--review-boundary--');
+    });
+
+    it('moves the sensitive field to the encrypted block when it encrypts values', () => {
+      const { output, decryptedValues } = sanitizeAndDecrypt(template, har);
+
+      expect(output).not.toContain(fakePassword);
+      expect(output).toContain('test-user');
+      expect(decryptedValues).toContain(fakePassword);
+    });
+  });
+
+  it('redacts the whole body when the boundary is not found in it', () => {
+    const har = harWithPostData({ mimeType: 'multipart/form-data; boundary=other-boundary', text: multipartText });
+
+    const output = Harmor.Builder().fromTemplate(template).sanitize(har);
+
+    expect(output).not.toContain(fakePassword);
+    expect(output).not.toContain('test-user');
   });
 });
