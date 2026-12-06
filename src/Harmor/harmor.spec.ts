@@ -36,13 +36,13 @@ const nonSensitiveValues = [ 'page=2', 'theme=dark', 'lang=en', 'Test User', 'gr
 const sanitizeWithTemplate = (template: HARmorTemplate): string =>
   Harmor.Builder().fromTemplate(template).sanitize(plantedSecretsHar);
 
-const harWithResponseText = (text: string): string => JSON.stringify({
+const harWithResponseText = (text: string, mimeType = 'text/plain'): string => JSON.stringify({
   log: {
     version: '1.2',
     creator: { name: 'harmor-test', version: '0.0.0' },
     entries: [ {
       request: { method: 'GET', url: 'https://app.example.test/page', headers: [], queryString: [], cookies: [] },
-      response: { status: 200, headers: [], cookies: [], content: { size: 0, mimeType: 'text/plain', text } },
+      response: { status: 200, headers: [], cookies: [], content: { size: 0, mimeType, text } },
     } ],
   },
 });
@@ -203,53 +203,64 @@ describe('sanitize a direct-encryption JWE', () => {
 });
 
 describe('sanitize a multipart body', () => {
-  const fakePassword = 'FAKE_MULTIPART_PASSWORD_0023';
-  const multipartText = [
+  const mimeType = 'multipart/form-data; boundary=review-boundary';
+  const template: HARmorTemplate = { type: 'basic', ...repositoryTemplate };
+
+  const multipartText = (passwordDisposition: string, password: string): string => [
     '--review-boundary',
     'Content-Disposition: form-data; name="username"',
     '',
     'test-user',
     '--review-boundary',
-    'Content-Disposition: form-data; name="password"',
+    `Content-Disposition: ${passwordDisposition}`,
     '',
-    fakePassword,
+    password,
     '--review-boundary--',
     '',
   ].join('\r\n');
-  const mimeType = 'multipart/form-data; boundary=review-boundary';
-  const template: HARmorTemplate = { type: 'basic', ...repositoryTemplate };
 
-  const postDataCases: [ string, RecordedPostData ][] = [
-    [ 'text only', { mimeType, text: multipartText } ],
-    [ 'params and text', { mimeType, text: multipartText, params: [ { name: 'username', value: 'test-user' }, { name: 'password', value: fakePassword } ] } ],
+  const bodyCases: [ string, string, string, string[] ][] = [
+    [ 'an ordinary field', 'form-data; name="password"', 'FAKE_MULTIPART_PASSWORD_0023', [ 'FAKE_MULTIPART_PASSWORD_0023' ] ],
+    [ 'a quoted filename that contains name=', 'form-data; filename="photo; name=avatar"; name="password"', 'FAKE_MULTIPART_PASSWORD_0024', [ 'FAKE_MULTIPART_PASSWORD_0024' ] ],
+    [ 'the boundary text inside the value', 'form-data; name="password"', 'FAKE_PREFIX_0025--review-boundaryFAKE_SUFFIX_0026', [ 'FAKE_PREFIX_0025', 'FAKE_SUFFIX_0026' ] ],
+    [ 'an extended name parameter', 'form-data; name*=UTF-8\'\'password', 'FAKE_MULTIPART_PASSWORD_0027', [ 'FAKE_MULTIPART_PASSWORD_0027' ] ],
+    [ 'a disposition that cannot be parsed', 'form-data; name="password', 'FAKE_MULTIPART_PASSWORD_0028', [ 'FAKE_MULTIPART_PASSWORD_0028' ] ],
   ];
 
-  describe.each(postDataCases)('with %s', (_caseName, postData) => {
-    const har = harWithPostData(postData);
+  const locationCases: [ string, (text: string, password: string) => string ][] = [
+    [ 'request text only', (text) => harWithPostData({ mimeType, text }) ],
+    [ 'request params and text', (text, password) => harWithPostData({ mimeType, text, params: [ { name: 'username', value: 'test-user' }, { name: 'password', value: password } ] }) ],
+    [ 'response text', (text) => harWithResponseText(text, mimeType) ],
+  ];
 
-    it('redacts the sensitive field when it replaces values', () => {
-      const output = Harmor.Builder().fromTemplate(template).sanitize(har);
+  describe.each(bodyCases)('with %s', (_bodyCaseName, passwordDisposition, password, secretFragments) => {
+    describe.each(locationCases)('in %s', (_locationCaseName, harWithMultipart) => {
+      const har = harWithMultipart(multipartText(passwordDisposition, password), password);
 
-      expect(output).not.toContain(fakePassword);
-      expect(output).toContain('test-user');
-      expect(output).toContain('name=\\"password\\"\\r\\n\\r\\n_harmored_\\r\\n--review-boundary--');
-    });
+      it('redacts the whole sensitive value when it replaces values', () => {
+        const output = Harmor.Builder().fromTemplate(template).sanitize(har);
 
-    it('moves the sensitive field to the encrypted block when it encrypts values', () => {
-      const { output, decryptedValues } = sanitizeAndDecrypt(template, har);
+        secretFragments.forEach(fragment => expect(output).not.toContain(fragment));
+        expect(output).toContain('test-user');
+        expect(output).toContain('\\r\\n\\r\\n_harmored_\\r\\n--review-boundary--');
+      });
 
-      expect(output).not.toContain(fakePassword);
-      expect(output).toContain('test-user');
-      expect(decryptedValues).toContain(fakePassword);
+      it('moves the whole sensitive value to the encrypted block when it encrypts values', () => {
+        const { output, decryptedValues } = sanitizeAndDecrypt(template, har);
+
+        secretFragments.forEach(fragment => expect(output).not.toContain(fragment));
+        expect(output).toContain('test-user');
+        expect(decryptedValues).toContain(password);
+      });
     });
   });
 
   it('redacts the whole body when the boundary is not found in it', () => {
-    const har = harWithPostData({ mimeType: 'multipart/form-data; boundary=other-boundary', text: multipartText });
+    const har = harWithPostData({ mimeType: 'multipart/form-data; boundary=other-boundary', text: multipartText('form-data; name="password"', 'FAKE_MULTIPART_PASSWORD_0023') });
 
     const output = Harmor.Builder().fromTemplate(template).sanitize(har);
 
-    expect(output).not.toContain(fakePassword);
+    expect(output).not.toContain('FAKE_MULTIPART_PASSWORD_0023');
     expect(output).not.toContain('test-user');
   });
 });

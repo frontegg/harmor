@@ -12,7 +12,9 @@ const urlHeaderNames = [ 'location', 'referer', 'content-location' ];
 const multipartBoundaryPattern = /;\s*boundary=(?:"([^"]+)"|([^\s;]+))/i;
 const multipartBodyStartPattern = /^--(\S+)\r?\ncontent-disposition:/i;
 const multipartHeadersEndPattern = /\r?\n\r?\n/;
-const multipartFieldNamePattern = /content-disposition:[^\r\n]*?;\s*name=(?:"([^"]*)"|([^\s;]+))/i;
+const contentDispositionHeaderPattern = /^content-disposition\s*:(.*)$/i;
+const dispositionTypePattern = /^\s*[^\s;]*\s*/;
+const dispositionParameterPattern = /;\s*([^\s=;]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s;"]+))\s*/y;
 
 export const matchAll: NameMatcher = () => true;
 
@@ -125,32 +127,74 @@ const findMultipartBoundary = (text: string, mimeType: string): string | undefin
   return multipartBodyStartPattern.exec(text)?.[1];
 };
 
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const parseDispositionFieldNames = (disposition: string): string[] | undefined => {
+  const parameters = disposition.replace(/[\s;]+$/, '');
+  const parameterPattern = new RegExp(dispositionParameterPattern);
+  parameterPattern.lastIndex = dispositionTypePattern.exec(parameters)?.[0].length ?? 0;
+  const fieldNames: string[] = [];
+  while (parameterPattern.lastIndex < parameters.length) {
+    const parameter = parameterPattern.exec(parameters);
+    if (!parameter) {
+      return undefined;
+    }
+    const parameterName = parameter[1].toLowerCase();
+    const parameterValue = parameter[2]?.replace(/\\(.)/g, '$1') ?? parameter[3];
+    if (parameterName === 'name') {
+      fieldNames.push(parameterValue);
+    }
+    if (parameterName === 'name*') {
+      fieldNames.push(decodeName(parameterValue.slice(parameterValue.lastIndexOf('\'') + 1)));
+    }
+  }
+  return fieldNames;
+};
+
+const parsePartFieldNames = (headers: string): string[] | undefined => {
+  const unfoldedHeaderLines = headers.replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/);
+  const fieldNames: string[] = [];
+  for (const headerLine of unfoldedHeaderLines) {
+    const disposition = contentDispositionHeaderPattern.exec(headerLine);
+    const dispositionFieldNames = disposition ? parseDispositionFieldNames(disposition[1]) : [];
+    if (!dispositionFieldNames) {
+      return undefined;
+    }
+    fieldNames.push(...dispositionFieldNames);
+  }
+  return fieldNames;
+};
+
 const redactMultipartPart = (part: string, matcher: NameMatcher, redact: Redact): string => {
   const headersEnd = multipartHeadersEndPattern.exec(part);
   if (!headersEnd) {
-    return part;
+    return /\S/.test(part) ? redact(part) : part;
   }
-  const nameMatch = multipartFieldNamePattern.exec(part.slice(0, headersEnd.index));
-  const fieldName = nameMatch?.[1] ?? nameMatch?.[2];
-  if (fieldName === undefined || !matcher(fieldName)) {
-    return part;
-  }
+  const fieldNames = parsePartFieldNames(part.slice(0, headersEnd.index));
+  const isUnparsedOrSensitive = !fieldNames || fieldNames.some(fieldName => matcher(fieldName));
   const valueStart = headersEnd.index + headersEnd[0].length;
-  const lineBreakAfterValue = /\r?\n$/.exec(part.slice(valueStart))?.[0] ?? '';
-  const value = part.slice(valueStart, part.length - lineBreakAfterValue.length);
-  if (!value) {
+  if (!isUnparsedOrSensitive || valueStart === part.length) {
     return part;
   }
-  return `${part.slice(0, valueStart)}${redact(value)}${lineBreakAfterValue}`;
+  return `${part.slice(0, valueStart)}${redact(part.slice(valueStart))}`;
 };
 
 const redactMultipart = (text: string, mimeType: string, matcher: NameMatcher, redact: Redact): string => {
   const boundary = findMultipartBoundary(text, mimeType);
-  const delimiter = `--${boundary}`;
-  if (!boundary || !text.includes(delimiter)) {
+  if (!boundary) {
     return redact(text);
   }
-  return text.split(delimiter).map(part => redactMultipartPart(part, matcher, redact)).join(delimiter);
+  const delimiterLinePattern = new RegExp(`(?:^|\\r?\\n)--${escapeRegExp(boundary)}(?:--)?[ \\t]*(?=\\r?\\n|$)`, 'g');
+  const delimiterLines = [ ...text.matchAll(delimiterLinePattern) ];
+  if (delimiterLines.length === 0) {
+    return redact(text);
+  }
+  const preamble = text.slice(0, delimiterLines[0].index);
+  return delimiterLines.reduce((redactedText, delimiterLine, lineIndex) => {
+    const partStart = (delimiterLine.index ?? 0) + delimiterLine[0].length;
+    const partEnd = delimiterLines[lineIndex + 1]?.index ?? text.length;
+    return `${redactedText}${delimiterLine[0]}${redactMultipartPart(text.slice(partStart, partEnd), matcher, redact)}`;
+  }, preamble);
 };
 
 const redactBodyText = (text: string | undefined, mimeType: string | undefined, matcher: NameMatcher, redact: Redact): string | undefined => {
