@@ -1,9 +1,12 @@
 import { HARmorOptions, HARmorRule } from '../types';
 import HarmorBuilder from './builder';
 import Crypto, { EncryptionOptions } from '../crypto';
-import * as getValue from 'get-value'
-import * as setValue from 'set-value'
+import getValue = require('get-value')
+import setValue = require('set-value')
 import { Entry } from 'har-format';
+import { secretValuePatterns } from './secretPatterns';
+
+const redactedPlaceholderPattern = /^(_harmored_|\[harmored_[A-Za-z0-9]{32}\])$/;
 
 export default class Harmor {
   rules: HARmorRule[];
@@ -35,6 +38,26 @@ export default class Harmor {
     return key
   }
 
+  redact = (value: string): string => {
+    if (redactedPlaceholderPattern.test(value)) {
+      return value
+    }
+    return this.shouldEncrypt ? this.encrypt(value) : '_harmored_'
+  }
+
+  private redactSecretValues = (node: unknown): unknown => {
+    if (typeof node === 'string') {
+      return secretValuePatterns.reduce((text, pattern) => text.replace(pattern, (match) => this.redact(match)), node)
+    }
+    if (Array.isArray(node)) {
+      return node.map(this.redactSecretValues)
+    }
+    if (node && typeof node === 'object') {
+      return Object.fromEntries(Object.entries(node).map(([ key, value ]) => [ key, this.redactSecretValues(value) ]))
+    }
+    return node
+  }
+
   sanitize = (input: string): string => {
     let content = input;
     const [ pathRules, regexRules ] = this.rules.reduce((acc, rule) => {
@@ -60,28 +83,28 @@ export default class Harmor {
     }
 
 
-    const jsonContent = JSON.parse(content);
-    const entries = jsonContent.log.entries;
-    jsonContent.log.entries = entries.map((entry: Entry) => {
+    const parsedContent = JSON.parse(content);
+    const entries = parsedContent.log.entries;
+    parsedContent.log.entries = entries.map((entry: Entry) => {
+      let sanitizedEntry = entry
       for (const rule of pathRules) {
         const selectors = Object.keys(rule.selector);
         for (const path of selectors) {
+          const replacement = rule.selector[path]
           if (path === '*') {
-            const value = entry
-            const replacement = rule.selector[path]
-            return replacement(value, this)
-          } else if (typeof rule.selector[path] === 'function') {
-            const value = getValue(entry, path)
-            const replacement = rule.selector[path]
-            const newValue = replacement(value, this)
-            setValue(entry, path, newValue)
+            sanitizedEntry = typeof replacement === 'function' ? replacement(sanitizedEntry, this) : replacement
+          } else if (typeof replacement === 'function') {
+            const value = getValue(sanitizedEntry, path)
+            setValue(sanitizedEntry, path, replacement(value, this))
           } else {
-            setValue(entry, path, rule.selector[path])
+            setValue(sanitizedEntry, path, replacement)
           }
         }
       }
-      return entry
+      return sanitizedEntry
     });
+
+    const jsonContent = this.redactSecretValues(parsedContent) as Record<string, unknown>
 
 
     if (this.shouldEncrypt) {

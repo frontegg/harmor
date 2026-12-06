@@ -47,6 +47,12 @@ You can use the CLI questionnaire to generate a template file for you.
 - **Easy to Use**: No need for a global installation. Use it directly with `npx`.
 - **Customizable**: Follow the CLI questionnaire to customize the sanitization to your liking.
 - **Template Support**: Use a template for a more streamlined process.
+- **Secure Defaults**: Header, cookie, query parameter and body names that look sensitive (password, secret, token, API key,
+  session, authorization) are always sanitized, in addition to the names you choose. Cookie, header and query parameter
+  names match by case-insensitive prefix, and query parameters are also sanitized inside request, redirect, `Location`
+  and `Referer` URLs. JSON, URL-encoded and multipart bodies are sanitized by field name; a multipart body whose boundary
+  cannot be found is sanitized as a whole. Well-known secret formats (JWT and JWE, Bearer tokens, private keys, common
+  cloud and SaaS tokens) are sanitized anywhere in the file.
 
 ## Contributing
 
