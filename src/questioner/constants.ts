@@ -11,7 +11,7 @@ export const commonSensitiveCookies = [
   'PHPSESSID', // Used by ASP.NET applications.
   'csrftoken', // Used by PHP applications for session management.
   'auth_token', // Used to store CSRF protection tokens.
-].map(cookie => cookie.replace('.', '\\.'))
+]
 
 
 export const commonSensitiveHeaders = [

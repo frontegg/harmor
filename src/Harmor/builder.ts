@@ -1,9 +1,22 @@
 import Harmor from './harmor';
-import { HARmorRule } from '../types';
+import { HARmorPathRule, HARmorRule } from '../types';
 import { EncryptionOptions } from '../crypto';
 import { Content, Cookie, Entry, Header, PostData, QueryString } from 'har-format';
-import * as setValue from 'set-value';
+import setValue = require('set-value');
 import { HARmorTemplate } from '../templates/types';
+import {
+  exactMatcher,
+  matchAll,
+  NameMatcher,
+  prefixMatcher,
+  redactContent,
+  redactCookieHeaders,
+  redactNameValues,
+  redactPostData,
+  redactUrl,
+  redactUrlHeaders,
+} from './redactors';
+import { isSensitiveName } from './secretPatterns';
 
 export default class HarmorBuilder {
 
@@ -42,236 +55,128 @@ export default class HarmorBuilder {
     return this
   }
 
-  /**
-   * Sanitize all cookies in the HAR file by encrypting them
-   * or replacing them with `_harmored_` if encryption is disabled.
-   */
-  allCookies() {
-
-    const headerArmorFn = (value: Header[], { shouldEncrypt, encrypt }: Harmor) => {
-      if (shouldEncrypt) {
-        return value.map(h => {
-          if (h.name.toLowerCase() !== 'set-cookie' ||
-            h.name.toLowerCase() !== 'cookie') {
-            return h
-          }
-          h.value = shouldEncrypt ? encrypt(h.value) : '_harmored_'
-          return h
-        })
-      }
+  private headersRule(matcher: NameMatcher): HARmorPathRule {
+    const armorFn = (headers: Header[], harmor: Harmor) => redactNameValues(headers, matcher, harmor.redact)
+    return {
+      type: 'path',
+      selector: {
+        'request.headers': armorFn,
+        'response.headers': armorFn,
+      },
     }
+  }
 
-    const cookieArmorFn = (value: Cookie[], { shouldEncrypt, encrypt }: Harmor) => {
-      if (shouldEncrypt) {
-        return value.map(c => {
-          c.value = encrypt(c.value)
-          return c
-        })
-      } else {
-        return value.map(c => {
-          c.value = '_harmored_'
-          return c
-        })
-      }
-    }
-
-    this.rules.push({
+  private cookiesRule(matcher: NameMatcher): HARmorPathRule {
+    const cookieArmorFn = (cookies: Cookie[], harmor: Harmor) => redactNameValues(cookies, matcher, harmor.redact)
+    const headerArmorFn = (headers: Header[], harmor: Harmor) => redactCookieHeaders(headers, matcher, harmor.redact)
+    return {
       type: 'path',
       selector: {
         'request.cookies': cookieArmorFn,
         'response.cookies': cookieArmorFn,
-        'response.headers': headerArmorFn,
         'request.headers': headerArmorFn,
-      }
-    })
+        'response.headers': headerArmorFn,
+      },
+    }
+  }
+
+  private queryParamsRule(matcher: NameMatcher): HARmorPathRule {
+    const urlArmorFn = (url: string, harmor: Harmor) => redactUrl(url, matcher, harmor.redact)
+    const headerArmorFn = (headers: Header[], harmor: Harmor) => redactUrlHeaders(headers, matcher, harmor.redact)
+    return {
+      type: 'path',
+      selector: {
+        'request.queryString': (queryString: QueryString[], harmor: Harmor) => redactNameValues(queryString, matcher, harmor.redact),
+        'request.url': urlArmorFn,
+        'response.redirectURL': urlArmorFn,
+        'request.headers': headerArmorFn,
+        'response.headers': headerArmorFn,
+      },
+    }
+  }
+
+  private bodyRule(matcher: NameMatcher): HARmorPathRule {
+    return {
+      type: 'path',
+      selector: {
+        'request.postData': (postData: PostData, harmor: Harmor) => redactPostData(postData, matcher, harmor.redact),
+        'response.content': (content: Content, harmor: Harmor) => redactContent(content, matcher, harmor.redact),
+      },
+    }
+  }
+
+  /**
+   * Sanitize all cookies (cookie lists, Cookie and Set-Cookie headers).
+   */
+  allCookies() {
+    this.rules.push(this.cookiesRule(matchAll))
     return this
   }
 
   /**
-   * Sanitize a specific cookie in the HAR file by encrypting its value.
+   * Sanitize cookies whose name starts with the given prefix (case-insensitive).
    * @param cookie - The name / prefix of the cookie to sanitize.
    */
   cookie(cookie: string) {
-    this.rules.push({
-      type: 'path',
-      selector: {
-        'request.cookies': (value, harmor) => {
-          return value.map(c => {
-            if (c.name.toLowerCase() !== cookie.toLowerCase()) {
-              return c
-            }
-            if (harmor.shouldEncrypt) {
-              c.value = harmor.encrypt(c.value)
-            } else {
-              c.value = '_harmored_'
-            }
-            return c
-          })
-        }
-      }
-    })
-
-    this.rules.push({
-      type: 'regex',
-      selector: new RegExp(`(${cookie}[^="]+=)([^;"=]+)`, 'g'),
-      replacement: (value, { shouldEncrypt, encrypt }) => {
-        if (shouldEncrypt) {
-          return value[0] + encrypt(value[1]);
-        }
-        return value[0] + '_harmored_'
-      }
-    })
+    this.rules.push(this.cookiesRule(prefixMatcher([ cookie ])))
     return this
   }
 
   /**
-   * Sanitize all headers in the HAR file by encrypting them
-   * or replacing them with `_harmored_` if encryption is disabled.
+   * Sanitize all request and response headers.
    */
   allHeaders() {
-
-    const headerArmorFn = (value: Header[], { shouldEncrypt, encrypt }: Harmor) => {
-      if (shouldEncrypt) {
-        return value.map(h => {
-          h.value = shouldEncrypt ? encrypt(h.value) : '_harmored_'
-          return h
-        })
-      }
-    }
-
-    this.rules.push({
-      type: 'path',
-      selector: {
-        'request.headers': headerArmorFn,
-        'response.headers': headerArmorFn
-      },
-    })
+    this.rules.push(this.headersRule(matchAll))
     return this
   }
 
   /**
-   * Sanitize a specific header in the HAR file by encrypting its value.
+   * Sanitize headers whose name starts with the given prefix (case-insensitive).
    * @param header - The name / prefix of the header to sanitize.
    */
   header(header: string) {
-    const armorFn = (value: Header[], harmor: Harmor) => {
-      return value.map(h => {
-        if (h.name.toLowerCase() !== header.toLowerCase()) {
-          return h
-        }
-        if (harmor.shouldEncrypt) {
-          h.value = harmor.encrypt(h.value)
-        } else {
-          h.value = '_harmored_'
-        }
-        return h
-      })
-    }
-    this.rules.push({
-      type: 'path',
-      selector: {
-        'request.headers': armorFn,
-        'response.headers': armorFn
-      },
-    })
+    this.rules.push(this.headersRule(prefixMatcher([ header ])))
     return this
   }
 
   /**
-   * Sanitize all query parameters in the HAR file by encrypting them
-   * or replacing them with `_harmored_` if encryption is disabled.
+   * Sanitize all query parameters, including the ones in request / redirect / Location / Referer URLs.
    */
   allQueryParams() {
-    const armorFn = (value: QueryString[], { shouldEncrypt, encrypt }: Harmor) => {
-      if (shouldEncrypt) {
-        return value.map(h => {
-          h.value = shouldEncrypt ? encrypt(h.value) : '_harmored_'
-          return h
-        })
-      }
-    }
-
-    this.rules.push({
-      type: 'path',
-      selector: {
-        'request.queryString': armorFn,
-      },
-    })
+    this.rules.push(this.queryParamsRule(matchAll))
     return this
   }
 
   /**
-   * Sanitize a specific query parameter in the HAR file by encrypting its value.
-   * @param params - The name / prefix of the query parameter to sanitize.
+   * Sanitize query parameters whose name starts with one of the given prefixes (case-insensitive).
+   * @param params - The names / prefixes of the query parameters to sanitize.
    */
   queryParam(params: string[]) {
-    const armorFn = (value: QueryString[], harmor: Harmor) => {
-      return value.map(h => {
-        if (params.indexOf(h.name.toLowerCase()) === -1) {
-          return h
-        }
-        if (harmor.shouldEncrypt) {
-          h.value = harmor.encrypt(h.value)
-        } else {
-          h.value = '_harmored_'
-        }
-        return h
-      })
-    }
-    this.rules.push({
-      type: 'path',
-      selector: {
-        'request.queryString': armorFn,
-      },
-    })
+    this.rules.push(this.queryParamsRule(prefixMatcher(params)))
     return this
   }
 
-  private applicationJsonReplacer = (input: string, restrictedKeys: string[], harmor: Harmor): string| undefined => {
-    try {
-      const json = JSON.parse(input)
-
-      const replacer = (key: string, value: string) => {
-        if (restrictedKeys.includes(key)) {
-          if (harmor.shouldEncrypt) {
-            return harmor.encrypt(value)
-          } else {
-            return '_harmored_'
-          }
-        }
-        return value
-      }
-      return JSON.stringify(json, replacer)
-    } catch (e) {
-      return input
-    }
+  /**
+   * Sanitize request / response body keys (JSON at any depth and URL-encoded forms, case-insensitive).
+   * @param restrictedKeys - The name of the body keys to sanitize their value.
+   */
+  contentKey(restrictedKeys: string[]) {
+    this.rules.push(this.bodyRule(exactMatcher(restrictedKeys)))
+    return this
   }
 
   /**
-   * Sanitize a specific request / response json body keys.
-   * @param restrictedKeys - The name of the json key to sanitize its value.
+   * Sanitize every header, cookie, query parameter and body key whose name looks sensitive
+   * (password, secret, token, api key, session, authorization, ...).
    */
-  contentKey(restrictedKeys: string[]) {
-    const contentArmorFn = (value: Content, harmor: Harmor) => {
-      if (value && value.text && value.mimeType === 'application/json') {
-        value.text = this.applicationJsonReplacer(value.text, restrictedKeys, harmor)
-      }
-      return value
-    }
-    const postDataArmorFn = (value: PostData, harmor: Harmor) => {
-      if (value && value.text && value.mimeType === 'application/json') {
-        value.text = this.applicationJsonReplacer(value.text, restrictedKeys, harmor)
-      }
-      return value
-    }
-
-    this.rules.push({
-      type: 'path',
-      selector: {
-        'request.postData': postDataArmorFn,
-        'response.content': contentArmorFn
-      },
-    })
+  sensitiveNames() {
+    this.rules.push(
+      this.headersRule(isSensitiveName),
+      this.cookiesRule(isSensitiveName),
+      this.queryParamsRule(isSensitiveName),
+      this.bodyRule(isSensitiveName),
+    )
+    return this
   }
 
   /**
@@ -279,26 +184,33 @@ export default class HarmorBuilder {
    * @param urlPathPrefix - The url path prefix to sanitize.
    */
   byUrlPath(urlPathPrefix: string[]) {
+    const redactedList = () => [ { name: '_harmored_', value: '_harmored_' } ]
+    const replaceWithPlaceholder = () => '_harmored_'
     this.rules.push({
       type: 'path',
       selector: {
-        '*': (value: Entry) => {
-          const { pathname } = new URL(value?.request?.url)
-          if (urlPathPrefix.find(urlPath => pathname.startsWith(urlPath))) {
-            setValue(value, 'request.cookies', [ { name: '_harmored_', value: '_harmored_' } ], { merge: false })
-            setValue(value, 'request.headers', [ { name: '_harmored_', value: '_harmored_' } ], { merge: false })
-            setValue(value, 'request.queryString', [ { name: '_harmored_', value: '_harmored_' } ], { merge: false })
-            setValue(value, 'request.content.text', '_harmored_', { merge: false })
-
-            setValue(value, 'response.cookies', [ { name: '_harmored_', value: '_harmored_' } ], { merge: false })
-            setValue(value, 'response.headers', [ { name: '_harmored_', value: '_harmored_' } ], { merge: false })
-            setValue(value, 'response.queryString', [ { name: '_harmored_', value: '_harmored_' } ], { merge: false })
-            setValue(value, 'response.content.text', '_harmored_', { merge: false })
+        '*': (entry: Entry) => {
+          const { pathname } = new URL(entry?.request?.url)
+          if (!urlPathPrefix.some(urlPath => pathname.startsWith(urlPath))) {
+            return entry
           }
-          return value
+          setValue(entry, 'request.url', redactUrl(entry.request.url, matchAll, replaceWithPlaceholder))
+          setValue(entry, 'request.cookies', redactedList(), { merge: false })
+          setValue(entry, 'request.headers', redactedList(), { merge: false })
+          setValue(entry, 'request.queryString', redactedList(), { merge: false })
+          if (entry.request.postData) {
+            setValue(entry, 'request.postData', { mimeType: entry.request.postData.mimeType, text: '_harmored_' }, { merge: false })
+          }
+
+          setValue(entry, 'response.redirectURL', redactUrl(entry.response?.redirectURL, matchAll, replaceWithPlaceholder))
+          setValue(entry, 'response.cookies', redactedList(), { merge: false })
+          setValue(entry, 'response.headers', redactedList(), { merge: false })
+          setValue(entry, 'response.content.text', '_harmored_', { merge: false })
+          return entry
         }
       },
     })
+    return this
   }
 
   /**
@@ -320,6 +232,8 @@ export default class HarmorBuilder {
     if (result.encryption.enabled) {
       this.encryption(result.encryption.password)
     }
+
+    this.sensitiveNames()
 
     if (result.allCookies) {
       this.allCookies()
